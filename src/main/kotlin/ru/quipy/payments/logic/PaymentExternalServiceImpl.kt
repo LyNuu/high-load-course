@@ -15,7 +15,15 @@ import ru.quipy.common.utils.SlidingWindowRateLimiter
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
 import java.io.InterruptedIOException
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
 import java.time.Duration
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Executors
+import java.util.concurrent.ThreadPoolExecutor
+import ru.quipy.common.utils.NamedThreadFactory
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
@@ -38,6 +46,16 @@ class PaymentExternalSystemAdapterImpl(
 
     companion object {
         private val logger = LoggerFactory.getLogger(PaymentExternalSystemAdapterImpl::class.java)
+        private val asyncClient by lazy {
+            HttpClient.newBuilder()
+                .version(HttpClient.Version.HTTP_1_1)
+                .executor(Executors.newFixedThreadPool(16, NamedThreadFactory("provider-http")))
+                .build()
+        }
+        private val resultExecutor by lazy {
+            ThreadPoolExecutor(16, 16, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue(4096),
+                NamedThreadFactory("payment-results"), ThreadPoolExecutor.CallerRunsPolicy())
+        }
         private val emptyBody = RequestBody.create(null, ByteArray(0))
         private val oneShotEmptyBody = object : RequestBody() {
             override fun contentType() = null
@@ -102,6 +120,10 @@ class PaymentExternalSystemAdapterImpl(
         paymentStartedAt: Long,
         deadline: Long
     ) {
+        if (accountName == "acc-12") {
+            submitAsync(paymentId, amount, paymentStartedAt, deadline)
+            return
+        }
         val maxAttempts = if (enabledRetries) MAX_ATTEMPTS else 1
         var lastSubmittedTxId: UUID? = null
         var lastResult: ExternalSysResponse? = null
@@ -204,6 +226,78 @@ class PaymentExternalSystemAdapterImpl(
         }
     }
 
+    private fun providerUrl(paymentId: UUID, transactionId: UUID, amount: Int, attemptMs: Long = 0L) =
+        buildString {
+            append("http://").append(paymentProviderHostPort).append("/external/process")
+            append("?serviceName=").append(properties.serviceName)
+            append("&token=").append(token)
+            append("&accountName=").append(accountName)
+            append("&transactionId=").append(transactionId)
+            append("&paymentId=").append(paymentId)
+            append("&amount=").append(amount)
+            if (attemptMs > 0) append("&").append(PROVIDER_TIMEOUT_PARAMETER).append("=").append(Duration.ofMillis(attemptMs))
+        }
+
+    private fun submitAsync(paymentId: UUID, amount: Int, startedAt: Long, deadline: Long) {
+        val tx = UUID.randomUUID()
+        var submittedTx: UUID? = null
+        fun finish(success: Boolean, reason: String?) {
+            paymentESService.update(paymentId) {
+                it.logProcessing(success, now(), submittedTx, reason = reason)
+            }
+        }
+
+        try {
+            recordSubmission(paymentId, tx, startedAt, deadline)
+            submittedTx = tx
+            val sendBy = deadline - FINAL_RESERVE_MS
+            if (now() >= sendBy || !parallelWindow.tryAcquire((sendBy - now()).coerceAtLeast(0))) {
+                throw IllegalStateException("Payment deadline: no concurrency slot available")
+            }
+            try {
+                if (!acquireRatePermit((sendBy - now()).coerceAtLeast(0))) {
+                    throw IllegalStateException("Insufficient time for rate limiter")
+                }
+                val remaining = sendBy - now()
+                check(remaining > 0) { "Payment deadline exceeded" }
+                val request = HttpRequest.newBuilder(URI(providerUrl(paymentId, tx, amount)))
+                    .timeout(Duration.ofMillis(remaining))
+                    .POST(HttpRequest.BodyPublishers.noBody())
+                    .build()
+                val start = System.nanoTime()
+                outgoingCounter.increment()
+                asyncClient.sendAsync(request, HttpResponse.BodyHandlers.ofString()).whenComplete { http, error ->
+                    parallelWindow.release()
+                    providerHttpTimer.record(System.nanoTime() - start, TimeUnit.NANOSECONDS)
+                    resultExecutor.execute {
+                        val response = try {
+                            if (error != null) throw error
+                            val parsed = mapper.readValue(http.body(), ExternalSysResponse::class.java)
+                            check(parsed.transactionId == tx.toString() && parsed.paymentId == paymentId.toString()) {
+                                "Mismatched provider response"
+                            }
+                            if (http.statusCode() in 200..299) parsed
+                            else failure(paymentId, tx, parsed.message ?: "HTTP ${http.statusCode()}")
+                        } catch (e: Exception) {
+                            failure(paymentId, tx, e.message ?: "Provider request failed")
+                        }
+                        try {
+                            finish(response.result, response.message)
+                        } catch (e: Exception) {
+                            logger.error("Failed to record provider result paymentId={} transactionId={}", paymentId, tx, e)
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                parallelWindow.release()
+                throw e
+            }
+        } catch (e: Exception) {
+            if (e is InterruptedException) Thread.currentThread().interrupt()
+            finish(false, e.message)
+        }
+    }
+
     private fun recordSubmission(
         paymentId: UUID,
         transactionId: UUID,
@@ -287,19 +381,7 @@ class PaymentExternalSystemAdapterImpl(
                 0L
             }
 
-            val requestUrl = buildString {
-                append("http://").append(paymentProviderHostPort).append("/external/process")
-                append("?serviceName=").append(properties.serviceName)
-                append("&token=").append(token)
-                append("&accountName=").append(accountName)
-                append("&transactionId=").append(transactionId)
-                append("&paymentId=").append(paymentId)
-                append("&amount=").append(amount)
-                if (enabledRetries) {
-                    // Duration.toString() выдаёт формат ISO-8601: PT1.591S.
-                    append("&").append(PROVIDER_TIMEOUT_PARAMETER).append("=").append(Duration.ofMillis(perAttemptMs).toString())
-                }
-            }
+            val requestUrl = providerUrl(paymentId, transactionId, amount, perAttemptMs)
 
             val body = if (enabledRetries) oneShotEmptyBody else emptyBody
             val request = Request.Builder().url(requestUrl).post(body).build()
