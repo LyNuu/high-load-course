@@ -23,11 +23,11 @@ import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.time.Duration
 import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.Executors
 import java.util.concurrent.ThreadPoolExecutor
 import ru.quipy.common.utils.NamedThreadFactory
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.ReentrantLock
 
 /**
@@ -48,16 +48,6 @@ class PaymentExternalSystemAdapterImpl(
 
     companion object {
         private val logger = LoggerFactory.getLogger(PaymentExternalSystemAdapterImpl::class.java)
-        private val asyncClient by lazy {
-            HttpClient.newBuilder()
-                .version(HttpClient.Version.HTTP_1_1)
-                .executor(Executors.newFixedThreadPool(16, NamedThreadFactory("provider-http")))
-                .build()
-        }
-        private val resultExecutor by lazy {
-            ThreadPoolExecutor(16, 16, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue(4096),
-                NamedThreadFactory("payment-results"), ThreadPoolExecutor.CallerRunsPolicy())
-        }
         private val emptyBody = RequestBody.create(null, ByteArray(0))
         private val oneShotEmptyBody = object : RequestBody() {
             override fun contentType() = null
@@ -83,6 +73,21 @@ class PaymentExternalSystemAdapterImpl(
     }
 
     private val accountName = properties.accountName
+    private val asyncClient by lazy {
+        val executor = ThreadPoolExecutor(16, 16, 0L, TimeUnit.MILLISECONDS,
+            ArrayBlockingQueue(properties.parallelRequests), NamedThreadFactory("provider-http"),
+            ThreadPoolExecutor.CallerRunsPolicy())
+        Metrics.gauge("shop.payments.http.queued", executor.queue) { it.size.toDouble() }
+        HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).executor(executor).build()
+    }
+    private val resultExecutor by lazy {
+        // Each dispatched call holds one parallelWindow permit until its result worker starts.
+        // Even simultaneous completions therefore have a reserved place in this queue.
+        val executor = ThreadPoolExecutor(16, 16, 0L, TimeUnit.MILLISECONDS,
+            ArrayBlockingQueue(properties.parallelRequests), NamedThreadFactory("payment-results"))
+        Metrics.gauge("shop.payments.results.queued", executor.queue) { it.size.toDouble() }
+        executor
+    }
     private val enabledRetries = serverTimeoutRetryEnabled && accountName == "acc-7"
     private val minimumAttemptMs = if (enabledRetries) MIN_ATTEMPT_MS else 1L
     private val waitReserveMs = if (enabledRetries) RESERVE_MS else 0L
@@ -242,6 +247,13 @@ class PaymentExternalSystemAdapterImpl(
 
     private val preparationTimer = Metrics.timer("shop.payments.es.prepare", "account", accountName)
     private val processedTimer = Metrics.timer("shop.payments.es.processed", "account", accountName)
+    private val slotWaitTimer = Metrics.timer("shop.payments.wait.slot", "account", accountName)
+    private val rateWaitTimer = Metrics.timer("shop.payments.wait.rate", "account", accountName)
+    private val resultWaitTimer = Metrics.timer("shop.payments.wait.result", "account", accountName)
+    private val dispatchTimer = Metrics.timer("shop.payments.http.dispatch", "account", accountName)
+    private val inFlight = AtomicInteger().also {
+        Metrics.gauge("shop.payments.http.inflight", listOf(io.micrometer.core.instrument.Tag.of("account", accountName)), it)
+    }
 
     fun createAndSubmit(orderId: UUID, paymentId: UUID, amount: Int, startedAt: Long, deadline: Long) {
         val tx = UUID.randomUUID()
@@ -276,11 +288,17 @@ class PaymentExternalSystemAdapterImpl(
                 submittedTx = tx
             }
             val sendBy = deadline - FINAL_RESERVE_MS
-            if (now() >= sendBy || !parallelWindow.tryAcquire((sendBy - now()).coerceAtLeast(0))) {
+            val slotStart = System.nanoTime()
+            val acquired = now() < sendBy && parallelWindow.tryAcquire((sendBy - now()).coerceAtLeast(0))
+            slotWaitTimer.record(System.nanoTime() - slotStart, TimeUnit.NANOSECONDS)
+            if (!acquired) {
                 throw IllegalStateException("Payment deadline: no concurrency slot available")
             }
             try {
-                if (!acquireRatePermit((sendBy - now()).coerceAtLeast(0))) {
+                val rateStart = System.nanoTime()
+                val permitted = acquireRatePermit((sendBy - now()).coerceAtLeast(0))
+                rateWaitTimer.record(System.nanoTime() - rateStart, TimeUnit.NANOSECONDS)
+                if (!permitted) {
                     throw IllegalStateException("Insufficient time for rate limiter")
                 }
                 val remaining = sendBy - now()
@@ -290,11 +308,17 @@ class PaymentExternalSystemAdapterImpl(
                     .POST(HttpRequest.BodyPublishers.noBody())
                     .build()
                 val start = System.nanoTime()
+                val pending = asyncClient.sendAsync(request, HttpResponse.BodyHandlers.ofString())
+                dispatchTimer.record(System.nanoTime() - start, TimeUnit.NANOSECONDS)
                 outgoingCounter.increment()
-                asyncClient.sendAsync(request, HttpResponse.BodyHandlers.ofString()).whenComplete { http, error ->
-                    parallelWindow.release()
-                    providerHttpTimer.record(System.nanoTime() - start, TimeUnit.NANOSECONDS)
+                inFlight.incrementAndGet()
+                pending.whenComplete { http, error ->
+                    val received = System.nanoTime()
+                    inFlight.decrementAndGet()
+                    providerHttpTimer.record(received - start, TimeUnit.NANOSECONDS)
                     resultExecutor.execute {
+                        parallelWindow.release()
+                        resultWaitTimer.record(System.nanoTime() - received, TimeUnit.NANOSECONDS)
                         val response = try {
                             if (error != null) throw error
                             val parsed = mapper.readValue(http.body(), ExternalSysResponse::class.java)

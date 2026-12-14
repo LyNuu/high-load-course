@@ -1,5 +1,6 @@
 package ru.quipy.payments.logic
 
+import io.micrometer.core.instrument.Metrics
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.http.HttpStatus
@@ -19,6 +20,8 @@ import java.util.concurrent.TimeUnit
 class OrderPayer(accounts: List<PaymentExternalSystemAdapter>) {
     private val case9Adapter = accounts.singleOrNull()?.takeIf { it.name() == "acc-12" }
         as? PaymentExternalSystemAdapterImpl
+    private val submissionWait = Metrics.timer("shop.payments.wait.submission", "account", "acc-12")
+    private val submissionWork = Metrics.timer("shop.payments.submission.work", "account", "acc-12")
 
     companion object {
         private val logger =
@@ -45,6 +48,10 @@ class OrderPayer(accounts: List<PaymentExternalSystemAdapter>) {
         NamedThreadFactory("payment-submission-executor"),
         ThreadPoolExecutor.AbortPolicy()
     )
+    init {
+        Metrics.gauge("shop.payments.submission.active", paymentExecutor) { it.activeCount.toDouble() }
+        Metrics.gauge("shop.payments.submission.queued", paymentExecutor.queue) { it.size.toDouble() }
+    }
 
     fun processPayment(
         orderId: UUID,
@@ -68,7 +75,12 @@ class OrderPayer(accounts: List<PaymentExternalSystemAdapter>) {
 
                 try {
                     if (case9Adapter != null) {
-                        case9Adapter.createAndSubmit(orderId, paymentId, amount, createdAt, deadline)
+                        submissionWait.record(queueWaitMs, TimeUnit.MILLISECONDS)
+                        try {
+                            case9Adapter.createAndSubmit(orderId, paymentId, amount, createdAt, deadline)
+                        } finally {
+                            submissionWork.record(System.nanoTime() - dbStarted, TimeUnit.NANOSECONDS)
+                        }
                         return@execute
                     }
                     // Создание платежа в Event Sourcing.
