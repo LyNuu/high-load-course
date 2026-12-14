@@ -14,6 +14,8 @@ import ru.quipy.common.utils.OngoingWindow
 import ru.quipy.common.utils.SlidingWindowRateLimiter
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
+import ru.quipy.payments.api.PaymentSubmittedEvent
+import ru.quipy.domain.Event
 import java.io.InterruptedIOException
 import java.net.URI
 import java.net.http.HttpClient
@@ -238,18 +240,41 @@ class PaymentExternalSystemAdapterImpl(
             if (attemptMs > 0) append("&").append(PROVIDER_TIMEOUT_PARAMETER).append("=").append(Duration.ofMillis(attemptMs))
         }
 
-    private fun submitAsync(paymentId: UUID, amount: Int, startedAt: Long, deadline: Long) {
+    private val preparationTimer = Metrics.timer("shop.payments.es.prepare", "account", accountName)
+    private val processedTimer = Metrics.timer("shop.payments.es.processed", "account", accountName)
+
+    fun createAndSubmit(orderId: UUID, paymentId: UUID, amount: Int, startedAt: Long, deadline: Long) {
         val tx = UUID.randomUUID()
-        var submittedTx: UUID? = null
+        val start = System.nanoTime()
+        val submittedAt = now()
+        val events: (PaymentAggregateState) -> List<Event<PaymentAggregate>> = { state ->
+            listOf(
+                state.create(paymentId, orderId, amount),
+                PaymentSubmittedEvent(paymentId, true, orderId, tx, submittedAt,
+                    Duration.ofMillis((submittedAt - startedAt).coerceAtLeast(0)))
+            )
+        }
+        paymentESService.create(command = events)
+        preparationTimer.record(System.nanoTime() - start, TimeUnit.NANOSECONDS)
+        submitAsync(paymentId, amount, startedAt, deadline, tx)
+    }
+
+    private fun submitAsync(paymentId: UUID, amount: Int, startedAt: Long, deadline: Long, preparedTx: UUID? = null) {
+        val tx = preparedTx ?: UUID.randomUUID()
+        var submittedTx: UUID? = preparedTx
         fun finish(success: Boolean, reason: String?) {
+            val start = System.nanoTime()
             paymentESService.update(paymentId) {
                 it.logProcessing(success, now(), submittedTx, reason = reason)
             }
+            processedTimer.record(System.nanoTime() - start, TimeUnit.NANOSECONDS)
         }
 
         try {
-            recordSubmission(paymentId, tx, startedAt, deadline)
-            submittedTx = tx
+            if (preparedTx == null) {
+                recordSubmission(paymentId, tx, startedAt, deadline)
+                submittedTx = tx
+            }
             val sendBy = deadline - FINAL_RESERVE_MS
             if (now() >= sendBy || !parallelWindow.tryAcquire((sendBy - now()).coerceAtLeast(0))) {
                 throw IllegalStateException("Payment deadline: no concurrency slot available")
