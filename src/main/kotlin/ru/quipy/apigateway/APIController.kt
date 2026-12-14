@@ -4,6 +4,7 @@ import io.micrometer.core.instrument.Metrics
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
+import org.springframework.beans.factory.annotation.Value
 import org.springframework.http.HttpStatus
 import org.springframework.web.bind.annotation.*
 import org.springframework.web.server.ResponseStatusException
@@ -14,12 +15,14 @@ import java.time.Duration
 import java.util.*
 
 @RestController
-class APIController {
+class APIController(@Value("\${payment.accounts}") accounts: String) {
 
     val logger: Logger = LoggerFactory.getLogger(APIController::class.java)
     private val incomingCounter = Metrics.counter("shop.payments.incoming")
+    private val ingressRejected = Metrics.counter("shop.payments.rejected", "reason", "ingress")
+    private val executorRejected = Metrics.counter("shop.payments.rejected", "reason", "executor")
     private val ingressLimiter = LeakingBucketRateLimiter(
-        rate = 10,
+        rate = if (accounts == "acc-12") 1000 else 10,
         window = Duration.ofSeconds(1),
         bucketSize = 11
     )
@@ -76,6 +79,7 @@ class APIController {
         val bucketSize = if (remainingMs >= 20_000L) 320 else 11
 
         if (!ingressLimiter.tick(bucketSize)) {
+            ingressRejected.increment()
             throw ResponseStatusException(
                 HttpStatus.TOO_MANY_REQUESTS,
                 "Ingress rate limit exceeded"
@@ -85,8 +89,13 @@ class APIController {
         val order = orderRepository.findById(orderId)
             ?: throw IllegalArgumentException("No such order $orderId")
 
-        val createdAt = orderPayer.processPayment(orderId, order.price, paymentId, deadline) {
-            orderRepository.save(order.copy(status = OrderStatus.PAYMENT_IN_PROGRESS))
+        val createdAt = try {
+            orderPayer.processPayment(orderId, order.price, paymentId, deadline) {
+                orderRepository.save(order.copy(status = OrderStatus.PAYMENT_IN_PROGRESS))
+            }
+        } catch (e: ResponseStatusException) {
+            if (e.statusCode == HttpStatus.TOO_MANY_REQUESTS) executorRejected.increment()
+            throw e
         }
         return PaymentSubmissionDto(createdAt, paymentId)
     }
