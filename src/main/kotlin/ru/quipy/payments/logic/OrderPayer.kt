@@ -40,11 +40,11 @@ class OrderPayer(accounts: List<PaymentExternalSystemAdapter>) {
     private lateinit var paymentService: PaymentService
 
     private val paymentExecutor = ThreadPoolExecutor(
-        256,
-        256,
+        1000,
+        1000,
         0L,
         TimeUnit.MILLISECONDS,
-        LinkedBlockingQueue(64),
+        LinkedBlockingQueue(100),
         NamedThreadFactory("payment-submission-executor"),
         ThreadPoolExecutor.AbortPolicy()
     )
